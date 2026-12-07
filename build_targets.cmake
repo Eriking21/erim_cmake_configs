@@ -1,16 +1,21 @@
 # ==============================================================================
 # ErimCompany CMake Helper: Convention-Based Build Targets (erim_set_build_targets)
 # ==============================================================================
-# Escaneia subpastas de <root_dir> (default: "srcs") e gera automaticamente o
-# target com o nome da pasta conforme o arquivo de entrada no topo da pasta:
+# Escaneia recursivamente <root_dir> (default: "srcs") e gera automaticamente
+# targets com o nome da pasta conforme o arquivo de entrada nela:
 #   - main(.win|.unix)?.cpp          -> add_executable(<pasta>)
 #   - shared(.win|.unix)?.cpp        -> add_library(<pasta> SHARED)
 #   - static(.win|.unix)?.cpp / lib  -> add_library(<pasta> STATIC)
 #   - object(.win|.unix)?.cpp        -> add_library(<pasta> OBJECT)
 #
-# Filtra automaticamente arquivos .win. / .unix. via platform.cmake.
-# Hook opcional: <pasta>/config.cmake (recebe `erim_target_name`).
-# Exporta lista `ERIM_BUILD_TARGETS` no escopo chamador.
+# Regras:
+#   - Filtra automaticamente arquivos .win. / .unix. via platform.cmake.
+#   - FATAL_ERROR se uma pasta tiver mais de 1 entry point (apos filtro de SO).
+#   - Targets aninhados sao suportados: arquivos de um sub-target sao excluidos
+#     automaticamente do target pai (pastas comuns sem entry point pertencem ao pai).
+#   - 2a passagem para `<pasta>/config.cmake` (recebe `erim_target_name`),
+#     permitindo linkar qualquer target irmao/filho sem depender de ordem alfabetica.
+#   - Exporta lista `ERIM_BUILD_TARGETS` no escopo chamador.
 # ==============================================================================
 
 include_guard(GLOBAL)
@@ -34,77 +39,124 @@ function(erim_set_build_targets)
         return()
     endif()
 
-    file(GLOB _folders CONFIGURE_DEPENDS LIST_DIRECTORIES TRUE "${_root_abs}/*")
-    set(_created_targets "")
+    file(GLOB_RECURSE _all_files CONFIGURE_DEPENDS
+        LIST_DIRECTORIES FALSE
+        RELATIVE "${_root_abs}"
+        "${_root_abs}/*")
 
-    foreach(_folder ${_folders})
-        if(NOT IS_DIRECTORY "${_folder}")
+    list(FILTER _all_files INCLUDE REGEX "\\.(c|C|cpp|CPP|cc|CC|cxx|CXX|c\\+\\+)$")
+    list(FILTER _all_files EXCLUDE REGEX "(^|/)\\.[^/]+/")
+    erim_filter_platform_sources(_all_files)
+
+    if(NOT _all_files)
+        set(ERIM_BUILD_TARGETS "" PARENT_SCOPE)
+        return()
+    endif()
+
+    # 1a passagem: descobrir recursivamente todas as pastas com entry point
+    set(_target_dirs "")
+    foreach(_rel_file ${_all_files})
+        get_filename_component(_rel_dir "${_rel_file}" DIRECTORY)
+        if(_rel_dir STREQUAL "")
             continue()
         endif()
 
-        get_filename_component(_folder_name "${_folder}" NAME)
-        if(_folder_name MATCHES "^\\.")
-            continue()
-        endif()
-        string(REPLACE " " "_" _target_name "${_folder_name}")
-
-        if(TARGET "${_target_name}")
-            continue()
-        endif()
-
-        file(GLOB_RECURSE _target_srcs CONFIGURE_DEPENDS
-            LIST_DIRECTORIES FALSE
-            "${_folder}/*")
-        list(FILTER _target_srcs INCLUDE REGEX "\\.(c|C|cpp|CPP|cc|CC|cxx|CXX|c\\+\\+)$")
-        erim_filter_platform_sources(_target_srcs)
-
-        if(NOT _target_srcs)
-            continue()
-        endif()
-
+        get_filename_component(_fname "${_rel_file}" NAME)
         set(_kind "")
-        foreach(_src ${_target_srcs})
-            get_filename_component(_src_dir "${_src}" DIRECTORY)
-            if(NOT _src_dir STREQUAL "${_folder}")
-                continue()
-            endif()
-            get_filename_component(_fname "${_src}" NAME)
-
-            if(_fname MATCHES "^main(\\.(win|unix))?\\.(c|C|cpp|CPP|cc|CC|cxx|CXX|c\\+\\+)$")
-                set(_kind "EXECUTABLE")
-                break()
-            elseif(_fname MATCHES "^shared(\\.(win|unix))?\\.(c|C|cpp|CPP|cc|CC|cxx|CXX|c\\+\\+)$")
-                set(_kind "SHARED")
-                break()
-            elseif(_fname MATCHES "^(static|lib)(\\.(win|unix))?\\.(c|C|cpp|CPP|cc|CC|cxx|CXX|c\\+\\+)$")
-                set(_kind "STATIC")
-                break()
-            elseif(_fname MATCHES "^object(\\.(win|unix))?\\.(c|C|cpp|CPP|cc|CC|cxx|CXX|c\\+\\+)$")
-                set(_kind "OBJECT")
-                break()
-            endif()
-        endforeach()
+        if(_fname MATCHES "^main(\\.(win|unix))?\\.(c|C|cpp|CPP|cc|CC|cxx|CXX|c\\+\\+)$")
+            set(_kind "EXECUTABLE")
+        elseif(_fname MATCHES "^shared(\\.(win|unix))?\\.(c|C|cpp|CPP|cc|CC|cxx|CXX|c\\+\\+)$")
+            set(_kind "SHARED")
+        elseif(_fname MATCHES "^(static|lib)(\\.(win|unix))?\\.(c|C|cpp|CPP|cc|CC|cxx|CXX|c\\+\\+)$")
+            set(_kind "STATIC")
+        elseif(_fname MATCHES "^object(\\.(win|unix))?\\.(c|C|cpp|CPP|cc|CC|cxx|CXX|c\\+\\+)$")
+            set(_kind "OBJECT")
+        endif()
 
         if(NOT _kind)
             continue()
         endif()
 
-        if(_kind STREQUAL "EXECUTABLE")
-            add_executable("${_target_name}" ${_target_srcs})
-            message(STATUS "[erim_set_build_targets] EXECUTABLE: ${_target_name}")
-        else()
-            add_library("${_target_name}" ${_kind} ${_target_srcs})
-            message(STATUS "[erim_set_build_targets] ${_kind} LIB: ${_target_name}")
+        string(MAKE_C_IDENTIFIER "${_rel_dir}" _dir_id)
+        if(DEFINED "_erim_dir_kind_${_dir_id}")
+            message(FATAL_ERROR
+                "[erim_set_build_targets] Pasta '${_root_rel}/${_rel_dir}' possui multiplos entry points: "
+                "'${_erim_dir_entry_${_dir_id}}' e '${_fname}'."
+            )
         endif()
 
-        if(EXISTS "${_folder}/config.cmake")
-            set("_erim_target_config_${_target_name}" "${_folder}/config.cmake")
+        set("_erim_dir_kind_${_dir_id}" "${_kind}")
+        set("_erim_dir_entry_${_dir_id}" "${_fname}")
+        list(APPEND _target_dirs "${_rel_dir}")
+    endforeach()
+
+    # 2a passagem: coletar srcs exclusivos de cada target (excluindo sub-targets) e criar targets
+    set(_created_targets "")
+    foreach(_rel_dir ${_target_dirs})
+        string(MAKE_C_IDENTIFIER "${_rel_dir}" _dir_id)
+        set(_kind "${_erim_dir_kind_${_dir_id}}")
+
+        get_filename_component(_folder_name "${_rel_dir}" NAME)
+        string(REPLACE " " "_" _target_name "${_folder_name}")
+
+        if(_target_name IN_LIST _created_targets)
+            message(FATAL_ERROR
+                "[erim_set_build_targets] Nome de target duplicado '${_target_name}' "
+                "(conflito em '${_root_rel}/${_rel_dir}')."
+            )
+        endif()
+        if(TARGET "${_target_name}")
+            continue()
+        endif()
+
+        # Sub-targets aninhados dentro desta pasta
+        set(_nested_dirs "")
+        foreach(_other_dir ${_target_dirs})
+            if(NOT _other_dir STREQUAL _rel_dir)
+                string(FIND "${_other_dir}" "${_rel_dir}/" _pos)
+                if(_pos EQUAL 0)
+                    list(APPEND _nested_dirs "${_other_dir}")
+                endif()
+            endif()
+        endforeach()
+
+        set(_target_srcs "")
+        foreach(_rel_file ${_all_files})
+            string(FIND "${_rel_file}" "${_rel_dir}/" _pos)
+            if(NOT _pos EQUAL 0)
+                continue()
+            endif()
+
+            set(_in_nested FALSE)
+            foreach(_nested ${_nested_dirs})
+                string(FIND "${_rel_file}" "${_nested}/" _npos)
+                if(_npos EQUAL 0)
+                    set(_in_nested TRUE)
+                    break()
+                endif()
+            endforeach()
+
+            if(NOT _in_nested)
+                list(APPEND _target_srcs "${_root_abs}/${_rel_file}")
+            endif()
+        endforeach()
+
+        if(_kind STREQUAL "EXECUTABLE")
+            add_executable("${_target_name}" ${_target_srcs})
+            message(STATUS "[erim_set_build_targets] EXECUTABLE: ${_target_name} (${_root_rel}/${_rel_dir})")
+        else()
+            add_library("${_target_name}" ${_kind} ${_target_srcs})
+            message(STATUS "[erim_set_build_targets] ${_kind} LIB: ${_target_name} (${_root_rel}/${_rel_dir})")
+        endif()
+
+        if(EXISTS "${_root_abs}/${_rel_dir}/config.cmake")
+            set("_erim_target_config_${_target_name}" "${_root_abs}/${_rel_dir}/config.cmake")
         endif()
 
         list(APPEND _created_targets "${_target_name}")
     endforeach()
 
-    # 2a passagem: incluir config.cmake apos todos os targets existirem
+    # 3a passagem: incluir config.cmake apos todos os targets existirem
     foreach(_target_name ${_created_targets})
         if(DEFINED "_erim_target_config_${_target_name}")
             set(erim_target_name "${_target_name}")
