@@ -98,11 +98,18 @@ function(erim_set_build_targets)
         endif()
 
         if(EXISTS "${_folder}/config.cmake")
-            set(erim_target_name "${_target_name}")
-            include("${_folder}/config.cmake")
+            set("_erim_target_config_${_target_name}" "${_folder}/config.cmake")
         endif()
 
         list(APPEND _created_targets "${_target_name}")
+    endforeach()
+
+    # 2a passagem: incluir config.cmake apos todos os targets existirem
+    foreach(_target_name ${_created_targets})
+        if(DEFINED "_erim_target_config_${_target_name}")
+            set(erim_target_name "${_target_name}")
+            include("${_erim_target_config_${_target_name}}")
+        endif()
     endforeach()
 
     set(ERIM_BUILD_TARGETS "${_created_targets}" PARENT_SCOPE)
