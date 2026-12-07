@@ -2,18 +2,18 @@
 # ErimCompany CMake Helper: Convention-Based Build Targets (erim_set_build_targets)
 # ==============================================================================
 # Escaneia recursivamente <root_dir> (default: "srcs") e gera automaticamente
-# targets com o nome da pasta conforme o arquivo de entrada nela:
-#   - main(.win|.unix)?.cpp          -> add_executable(<pasta>)
-#   - shared(.win|.unix)?.cpp        -> add_library(<pasta> SHARED)
-#   - static(.win|.unix)?.cpp / lib  -> add_library(<pasta> STATIC)
-#   - object(.win|.unix)?.cpp        -> add_library(<pasta> OBJECT)
+# targets com o nome da pasta (ou `${PROJECT_NAME}` se na raiz de <root_dir>):
+#   - main(.win|.unix)?.cpp          -> add_executable(<nome>)
+#   - shared(.win|.unix)?.cpp        -> add_library(<nome> SHARED)
+#   - static(.win|.unix)?.cpp / lib  -> add_library(<nome> STATIC)
+#   - object(.win|.unix)?.cpp        -> add_library(<nome> OBJECT)
 #
 # Regras:
 #   - Filtra automaticamente arquivos .win. / .unix. via platform.cmake.
 #   - FATAL_ERROR se uma pasta tiver mais de 1 entry point (apos filtro de SO).
 #   - Targets aninhados sao suportados: arquivos de um sub-target sao excluidos
 #     automaticamente do target pai (pastas comuns sem entry point pertencem ao pai).
-#   - 2a passagem para `<pasta>/config.cmake` (recebe `erim_target_name`),
+#   - 3a passagem para `<pasta>/config.cmake` (recebe `erim_target_name`),
 #     permitindo linkar qualquer target irmao/filho sem depender de ordem alfabetica.
 #   - Exporta lista `ERIM_BUILD_TARGETS` no escopo chamador.
 # ==============================================================================
@@ -53,12 +53,12 @@ function(erim_set_build_targets)
         return()
     endif()
 
-    # 1a passagem: descobrir recursivamente todas as pastas com entry point
+    # 1a passagem: descobrir recursivamente todas as pastas com entry point (incluindo raiz ".")
     set(_target_dirs "")
     foreach(_rel_file ${_all_files})
         get_filename_component(_rel_dir "${_rel_file}" DIRECTORY)
         if(_rel_dir STREQUAL "")
-            continue()
+            set(_rel_dir ".")
         endif()
 
         get_filename_component(_fname "${_rel_file}" NAME)
@@ -77,10 +77,17 @@ function(erim_set_build_targets)
             continue()
         endif()
 
-        string(MAKE_C_IDENTIFIER "${_rel_dir}" _dir_id)
+        if(_rel_dir STREQUAL ".")
+            set(_dir_id "__ERIM_ROOT__")
+            set(_disp_dir "${_root_rel}")
+        else()
+            string(MAKE_C_IDENTIFIER "${_rel_dir}" _dir_id)
+            set(_disp_dir "${_root_rel}/${_rel_dir}")
+        endif()
+
         if(DEFINED "_erim_dir_kind_${_dir_id}")
             message(FATAL_ERROR
-                "[erim_set_build_targets] Pasta '${_root_rel}/${_rel_dir}' possui multiplos entry points: "
+                "[erim_set_build_targets] Pasta '${_disp_dir}' possui multiplos entry points: "
                 "'${_erim_dir_entry_${_dir_id}}' e '${_fname}'."
             )
         endif()
@@ -93,16 +100,25 @@ function(erim_set_build_targets)
     # 2a passagem: coletar srcs exclusivos de cada target (excluindo sub-targets) e criar targets
     set(_created_targets "")
     foreach(_rel_dir ${_target_dirs})
-        string(MAKE_C_IDENTIFIER "${_rel_dir}" _dir_id)
-        set(_kind "${_erim_dir_kind_${_dir_id}}")
+        if(_rel_dir STREQUAL ".")
+            set(_dir_id "__ERIM_ROOT__")
+            set(_disp_dir "${_root_rel}")
+            set(_folder_name "${PROJECT_NAME}")
+            set(_cfg_path "${_root_abs}/config.cmake")
+        else()
+            string(MAKE_C_IDENTIFIER "${_rel_dir}" _dir_id)
+            set(_disp_dir "${_root_rel}/${_rel_dir}")
+            get_filename_component(_folder_name "${_rel_dir}" NAME)
+            set(_cfg_path "${_root_abs}/${_rel_dir}/config.cmake")
+        endif()
 
-        get_filename_component(_folder_name "${_rel_dir}" NAME)
+        set(_kind "${_erim_dir_kind_${_dir_id}}")
         string(REPLACE " " "_" _target_name "${_folder_name}")
 
         if(_target_name IN_LIST _created_targets)
             message(FATAL_ERROR
                 "[erim_set_build_targets] Nome de target duplicado '${_target_name}' "
-                "(conflito em '${_root_rel}/${_rel_dir}')."
+                "(conflito em '${_disp_dir}')."
             )
         endif()
         if(TARGET "${_target_name}")
@@ -112,7 +128,12 @@ function(erim_set_build_targets)
         # Sub-targets aninhados dentro desta pasta
         set(_nested_dirs "")
         foreach(_other_dir ${_target_dirs})
-            if(NOT _other_dir STREQUAL _rel_dir)
+            if(_other_dir STREQUAL _rel_dir OR _other_dir STREQUAL ".")
+                continue()
+            endif()
+            if(_rel_dir STREQUAL ".")
+                list(APPEND _nested_dirs "${_other_dir}")
+            else()
                 string(FIND "${_other_dir}" "${_rel_dir}/" _pos)
                 if(_pos EQUAL 0)
                     list(APPEND _nested_dirs "${_other_dir}")
@@ -122,9 +143,11 @@ function(erim_set_build_targets)
 
         set(_target_srcs "")
         foreach(_rel_file ${_all_files})
-            string(FIND "${_rel_file}" "${_rel_dir}/" _pos)
-            if(NOT _pos EQUAL 0)
-                continue()
+            if(NOT _rel_dir STREQUAL ".")
+                string(FIND "${_rel_file}" "${_rel_dir}/" _pos)
+                if(NOT _pos EQUAL 0)
+                    continue()
+                endif()
             endif()
 
             set(_in_nested FALSE)
@@ -143,14 +166,14 @@ function(erim_set_build_targets)
 
         if(_kind STREQUAL "EXECUTABLE")
             add_executable("${_target_name}" ${_target_srcs})
-            message(STATUS "[erim_set_build_targets] EXECUTABLE: ${_target_name} (${_root_rel}/${_rel_dir})")
+            message(STATUS "[erim_set_build_targets] EXECUTABLE: ${_target_name} (${_disp_dir})")
         else()
             add_library("${_target_name}" ${_kind} ${_target_srcs})
-            message(STATUS "[erim_set_build_targets] ${_kind} LIB: ${_target_name} (${_root_rel}/${_rel_dir})")
+            message(STATUS "[erim_set_build_targets] ${_kind} LIB: ${_target_name} (${_disp_dir})")
         endif()
 
-        if(EXISTS "${_root_abs}/${_rel_dir}/config.cmake")
-            set("_erim_target_config_${_target_name}" "${_root_abs}/${_rel_dir}/config.cmake")
+        if(EXISTS "${_cfg_path}")
+            set("_erim_target_config_${_target_name}" "${_cfg_path}")
         endif()
 
         list(APPEND _created_targets "${_target_name}")
